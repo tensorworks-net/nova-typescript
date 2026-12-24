@@ -1,0 +1,66 @@
+{
+  "name": "@tensorworks-net/nova",
+  "version": "0.1.0",
+  "description": "Follow, search, download, publish and serve signed file collections on the Nova peer-to-peer network.",
+  "keywords": [
+    "nova",
+    "peer-to-peer",
+    "p2p",
+    "content-addressed",
+    "blake3",
+    "file-sharing",
+    "tensorworks"
+  ],
+  "license": "MIT",
+  "author": "Evan Jacobs",
+  "homepage": "https://github.com/tensorworks-net/nova-typescript#readme",
+  "bugs": "https://github.com/tensorworks-net/nova-typescript/issues",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/tensorworks-net/nova-typescript.git"
+  },
+  "type": "module",
+  "sideEffects": false,
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=20.19"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "scripts": {
+    "build": "node -e \"require('node:fs').rmSync('dist', { recursive: true, force: true })\" && tsc -p tsconfig.build.json",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "format": "prettier --write .",
+    "format:check": "prettier --check .",
+    "test": "vitest run",
+    "smoke": "sh scripts/smoke.sh",
+    "prepack": "npm run build"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^2.5.0",
+    "@noble/curves": "^2.5.2",
+    "@noble/hashes": "^2.5.1"
+  },
+  "devDependencies": {
+    "@eslint/js": "^10.0.1",
+    "@types/node": "^26.6.12",
+    "eslint": "^10.17.0",
+    "prettier": "^3.10.3",
+    "typescript": "~6.0.3",
+    "typescript-eslint": "^8.77.0",
+    "vitest": "^5.1.2"
+  }
+}
