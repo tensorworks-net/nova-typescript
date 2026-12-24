@@ -2,6 +2,7 @@ import { readFileSync } from 'node:fs';
 import { mkdtemp, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { onTestFinished } from 'vitest';
 
 export interface Published {
@@ -26,7 +27,7 @@ interface Fixtures {
 }
 
 export const fixturePath = (name: string): string =>
-  new URL(`./fixtures/${name}`, import.meta.url).pathname;
+  fileURLToPath(new URL(`./fixtures/${name}`, import.meta.url));
 const read = (name: string): unknown => JSON.parse(readFileSync(fixturePath(name), 'utf8'));
 export const fixtures = read('fixtures.json') as Fixtures;
 
