@@ -13,6 +13,8 @@ const PORT = 47_474;
 const GROUP = '239.255.42.99';
 const INTERVAL = 2000;
 const FRESH = 8000;
+/** Before every time of `performance.now()`, which starts at 0 with the process. */
+const NEVER = -Infinity;
 const MAX_PEERS = 1024;
 const MAX_CONTACTS = 8;
 
@@ -138,7 +140,7 @@ export class Discovery {
     const tick = (): void => {
       this.announce();
       for (const seed of addresses) this.join(seed);
-      const old = Date.now() - 4 * FRESH;
+      const old = performance.now() - 4 * FRESH;
       for (const [key, contact] of this.#contacts) {
         if (Math.max(contact.answeredAt, contact.challengedAt) < old) this.#contacts.delete(key);
       }
@@ -195,8 +197,8 @@ export class Discovery {
   private join(seed: PeerAddress): void {
     const nonce = randomU64().toString();
     const key = `${seed.host}:${seed.port}`;
-    const sent = this.#pending.get(key)?.filter((p) => p.at > Date.now() - INTERVAL) ?? [];
-    this.#pending.set(key, [...sent, { nonce, at: Date.now() }]);
+    const sent = this.#pending.get(key)?.filter((p) => p.at > performance.now() - INTERVAL) ?? [];
+    this.#pending.set(key, [...sent, { nonce, at: performance.now() }]);
     // Without a server there is no port to name, and a seed then just cannot introduce this process.
     this.send(this.message('JOIN', this.options.tcpPort ?? this.port, nonce), seed.port, seed.host);
   }
@@ -255,7 +257,7 @@ export class Discovery {
     nonce: string | undefined,
   ): void {
     const key = `${from.address}:${from.port}`;
-    const now = Date.now();
+    const now = performance.now();
     let contact = this.#contacts.get(key);
     if (contact?.session !== session || contact.port !== port) {
       if (!contact && this.#contacts.size >= MAX_PEERS) return;
@@ -264,9 +266,9 @@ export class Discovery {
         port,
         lan,
         challenge: 0n,
-        challengedAt: 0,
-        answeredAt: 0,
-        joinedAt: 0,
+        challengedAt: NEVER,
+        answeredAt: NEVER,
+        joinedAt: NEVER,
         nonce: undefined,
         verified: false,
         checking: false,
@@ -288,17 +290,17 @@ export class Discovery {
     const contact = this.#contacts.get(`${from.address}:${from.port}`);
     if (
       contact?.session !== session ||
-      contact.challengedAt === 0 ||
+      contact.challengedAt === NEVER ||
       parseU64(challenge) !== contact.challenge ||
-      Date.now() - contact.challengedAt > FRESH
+      performance.now() - contact.challengedAt > FRESH
     ) {
       return;
     }
-    contact.challengedAt = 0;
-    contact.answeredAt = Date.now();
+    contact.challengedAt = NEVER;
+    contact.answeredAt = performance.now();
     const address = { host: from.address, port: contact.port, session };
     if (contact.lan) this.options.onPeer(address);
-    if (contact.joinedAt > 0) {
+    if (contact.joinedAt > NEVER) {
       this.introduce(contact, from);
       if (!contact.verified && !contact.checking && this.options.identify) {
         contact.checking = true;
@@ -315,7 +317,7 @@ export class Discovery {
     const { nonce } = contact;
     if (nonce === undefined || this.options.tcpPort === undefined) return;
     contact.nonce = undefined;
-    const now = Date.now();
+    const now = performance.now();
     const others = [...this.#contacts].filter(
       ([, other]) =>
         other !== contact &&
@@ -335,7 +337,7 @@ export class Discovery {
     const key = `${from.address}:${from.port}`;
     const port = parsePort(rest[0]);
     const sent = this.#pending.get(key);
-    const known = sent?.some((p) => p.nonce === rest[1] && p.at > Date.now() - INTERVAL);
+    const known = sent?.some((p) => p.nonce === rest[1] && p.at > performance.now() - INTERVAL);
     if (!known || port === undefined || rest.length > 2 + MAX_CONTACTS) return;
     this.#pending.delete(key);
     this.options.onPeer({ host: from.address, port, session });

@@ -63,7 +63,8 @@ class Scope {
   #used = 0;
   #heads = new Map<string, AnnouncedHead>();
   #versions = new Map<string, Version>();
-  #refreshed = 0;
+  // Not by the time of day: after that is set back, old heads would count as fresh.
+  #refreshed = -Infinity;
   #refreshing: Promise<void> | undefined;
 
   constructor(
@@ -73,9 +74,9 @@ class Scope {
 
   /** Look for versions published since the last time. */
   async refresh(): Promise<void> {
-    if (Date.now() - this.#refreshed < HEADS_FRESH) return;
+    if (performance.now() - this.#refreshed < HEADS_FRESH) return;
     this.#refreshing ??= this.load().finally(() => {
-      this.#refreshed = Date.now();
+      this.#refreshed = performance.now();
       this.#refreshing = undefined;
     });
     await this.#refreshing;
@@ -119,12 +120,12 @@ class Scope {
       toHex(hashes.subarray(i * 32, i * 32 + 32)),
     );
     const parts: Uint8Array[] = [];
-    const begun = Date.now();
+    const begun = performance.now();
     let size = 0;
     const read = (id: string) => readObject(this.store, id, RANGE).catch(() => undefined);
     for await (const object of mapAhead(ids, 8, read)) {
       const length = 4 + (object?.length ?? 0);
-      if (size > 0 && (size + length > MAX_ENCODED || Date.now() - begun > GATHERING)) break;
+      if (size > 0 && (size + length > MAX_ENCODED || performance.now() - begun > GATHERING)) break;
       parts.push(be32(object?.length ?? ABSENT), object ?? EMPTY);
       size += length;
     }

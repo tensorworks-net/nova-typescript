@@ -108,17 +108,17 @@ class Wire {
   }
 
   async read(length: number): Promise<Uint8Array> {
-    const deadline = Date.now() + this.timeout + length / 8;
+    const deadline = performance.now() + this.timeout + length / 8;
     let seen = this.#inbox.size;
-    let quiet = Date.now() + this.timeout;
+    let quiet = performance.now() + this.timeout;
     while (this.#inbox.size < length) {
       if (this.#error) throw this.#error;
       if (this.#inbox.size > seen) {
         seen = this.#inbox.size;
-        quiet = Date.now() + this.timeout;
+        quiet = performance.now() + this.timeout;
       }
       this.socket.resume();
-      const wait = Math.min(quiet, deadline) - Date.now();
+      const wait = Math.min(quiet, deadline) - performance.now();
       let timer: NodeJS.Timeout | undefined;
       const timely = await new Promise<boolean>((resolve) => {
         this.#wake = () => {

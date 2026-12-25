@@ -1,7 +1,7 @@
 import { connect } from 'node:net';
 import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
-import { describe, expect, it, onTestFinished } from 'vitest';
+import { describe, expect, it, onTestFinished, vi } from 'vitest';
 import { derive, keyed } from '../src/blake3.js';
 import { fromHex, toHex } from '../src/bytes.js';
 import { Fields, decode, encode } from '../src/cbor.js';
@@ -101,6 +101,23 @@ describe('server', () => {
     const good = await startServer(honest);
     client.addPeer(good.address);
     expect(Buffer.compare(await readAll(index.read(file)), large)).toBe(0);
+  });
+
+  it('serves new versions after the clock is set back', async () => {
+    const store = new MemoryStore();
+    const first = await Draft.create(store, 'Index').publish(owner);
+    const server = await startServer(store);
+    const client = newClient({ peers: [server.address] });
+    const now = Date.now.bind(Date);
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() - 3_600_000);
+    onTestFinished(() => {
+      clock.mockRestore();
+    });
+    const draft = await Draft.open(store, first.indexId);
+    await draft.addFile(new Uint8Array(1), { name: 'new' });
+    await draft.publish(owner);
+    await new Promise((resolve) => setTimeout(resolve, 600));
+    expect((await client.open(first.indexId)).sequence).toBe(1);
   });
 
   it('survives garbage', async () => {

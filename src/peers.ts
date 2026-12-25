@@ -244,7 +244,7 @@ export class PeerPool {
 
   private penalize(peer: Peer): void {
     peer.failures += 1;
-    peer.retryAt = Date.now() + 1000 * 2 ** Math.min(peer.failures, 6);
+    peer.retryAt = performance.now() + 1000 * 2 ** Math.min(peer.failures, 6);
   }
 
   /**
@@ -252,7 +252,7 @@ export class PeerPool {
    * before them those of a higher `rank`.
    */
   private order(rank: (peer: Peer) => number = () => 0): Peer[] {
-    const now = Date.now();
+    const now = performance.now();
     const all = [...this.#peers.values()];
     const turn = all.length > 0 ? this.#turn++ % all.length : 0;
     const place = (peer: Peer): number => (peer.retryAt > now ? 2 : rank(peer));
