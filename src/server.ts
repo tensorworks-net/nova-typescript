@@ -8,10 +8,19 @@ import {
 import { GROUP, Outboard, RANGE, derive, encodeRange, hash, keyed } from './blake3.js';
 import { be32, be64, concat, equal, fromHex, randomBytes, readBe64, toHex } from './bytes.js';
 import { Fields, MAX_OBJECT, decode, encode, isMap, type Cbor } from './cbor.js';
-import { Channel, Identity, PRIVATE, RPC, TICKET } from './channel.js';
+import { ABSENT, BATCH, Channel, Identity, PRIVATE, RPC, TICKET } from './channel.js';
+import { CODECS, Chooser, ZSTD } from './compression.js';
 import { Discovery, type AnnouncedHead } from './discovery.js';
 import { InvalidArgumentError, NetworkError, UnavailableError } from './errors.js';
-import { formatAddress, parseAddress, sealHead, topicOf, type PeerAddress } from './peers.js';
+import { mapAhead } from './library.js';
+import {
+  MAX_ENCODED,
+  formatAddress,
+  parseAddress,
+  sealHead,
+  topicOf,
+  type PeerAddress,
+} from './peers.js';
 import { alias, peeringCommitment, type SecretKey } from './secrets.js';
 import { readObject, type Store } from './store.js';
 import { decodeDirectory, findLeaf, type Objects } from './tree.js';
@@ -30,6 +39,8 @@ export interface ServeOptions {
   readonly seeds?: readonly string[];
   /** Peering keys of the private indexes to serve. Without its key a private index stays unavailable. */
   readonly peeringKeys?: readonly SecretKey[];
+  /** Compress replies for peers that accept it, where Node.js has zstd (22.15 and later). On by default. */
+  readonly compression?: boolean;
   /** Who this server is to its peers. A new identity by default. */
   readonly identity?: Identity;
   /** Milliseconds after which an idle or stuck connection closes. The default is 10,000. */
@@ -40,7 +51,11 @@ const MAX_CONNECTIONS = 64;
 const MAX_PER_HOST = 16;
 const OUTBOARD_BYTES = 64 * 1024 * 1024;
 const HEADS_FRESH = 500;
+/** Milliseconds to spend on a batch. The reader asks again for the rest, before it gives up waiting. */
+const GATHERING = 1000;
 const EMPTY = new Uint8Array(0);
+/** The length in a request header has 48 bits. */
+const LENGTH = (1n << 48n) - 1n;
 
 /** What one kind of session can see: the public store, or the realm of one peering key. */
 class Scope {
@@ -96,6 +111,24 @@ class Scope {
 
   version(token: string): Version | undefined {
     return this.#versions.get(token);
+  }
+
+  /** The objects with these hashes in the same order, as many as fit into a reply. */
+  async batch(hashes: Uint8Array): Promise<Uint8Array> {
+    const ids = Array.from({ length: hashes.length / 32 }, (_, i) =>
+      toHex(hashes.subarray(i * 32, i * 32 + 32)),
+    );
+    const parts: Uint8Array[] = [];
+    const begun = Date.now();
+    let size = 0;
+    const read = (id: string) => readObject(this.store, id, RANGE).catch(() => undefined);
+    for await (const object of mapAhead(ids, 8, read)) {
+      const length = 4 + (object?.length ?? 0);
+      if (size > 0 && (size + length > MAX_ENCODED || Date.now() - begun > GATHERING)) break;
+      parts.push(be32(object?.length ?? ABSENT), object ?? EMPTY);
+      size += length;
+    }
+    return concat(...parts);
   }
 
   async object(id: string): Promise<Uint8Array | undefined> {
@@ -289,14 +322,17 @@ export class Server implements AsyncDisposable {
 
   private async converse(socket: Socket): Promise<void> {
     const channel = await Channel.accept(socket, this.#identity, this.options.timeout ?? 10_000);
+    const codecs = (this.options.compression ?? true) ? CODECS : 0;
+    const chooser = new Chooser();
     let scope = this.#public;
     for (let first = true; ; first = false) {
       const header = await channel.read(48);
       const [key, start, length] = [
         header.subarray(0, 32),
         readBe64(header, 32),
-        readBe64(header, 40),
+        readBe64(header, 40) & LENGTH,
       ];
+      const [accepted, pace] = [header[40]! & codecs, header[41]!];
       if (start === PRIVATE) {
         if (!first || length !== 0n) return;
         const admitted = await channel.admit(key, this.#keys);
@@ -305,14 +341,19 @@ export class Server implements AsyncDisposable {
         continue;
       }
       let reply: Uint8Array | undefined;
-      if (start === RPC) {
+      if (start === RPC || start === BATCH) {
         if (length < 1n || length > 16_384n) return;
-        reply = await this.call(scope, key, await channel.read(Number(length)));
+        if (start === BATCH && length % 32n !== 0n) return;
+        const body = await channel.read(Number(length));
+        reply = await (start === RPC ? this.call(scope, key, body) : scope.batch(body));
       } else if (start === TICKET) {
         const name = randomBytes(16);
         reply = concat(name, this.ticketKey(name));
       } else reply = await this.supply(scope, toHex(key), start, length);
-      await channel.write(concat(be32(reply?.length ?? 0), reply ?? EMPTY));
+      reply ??= EMPTY;
+      const packed = accepted ? await chooser.shrink(toHex(key), reply, pace) : undefined;
+      const prefix = be32(packed ? ZSTD * 2 ** 24 + packed.length : reply.length);
+      await channel.write(prefix, packed ?? reply);
     }
   }
 

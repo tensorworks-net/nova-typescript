@@ -17,7 +17,9 @@ import {
   type FolderEntry,
   type NovaIndex,
 } from '../src/index.js';
-import { newClient, startServer } from './helpers.js';
+import { BATCH } from '../src/channel.js';
+import { CODECS, ZSTD } from '../src/compression.js';
+import { newClient, startServer, watchTraffic } from './helpers.js';
 import { collect, largeFile, readAll, temporaryDirectory } from './support.js';
 
 const cli = process.env['NOVA_CLI'];
@@ -52,18 +54,20 @@ async function profile() {
     const { stdout } = await started;
     return (stdout.trim() === '' ? {} : JSON.parse(stdout)) as Record<string, unknown>;
   };
+  let stop = async (): Promise<void> => Promise.resolve();
   const serve = () => {
     const child = spawn(cli!, [...base, '--seed-port', `${seed}`, 'serve'], {
       env,
       stdio: 'ignore',
     });
-    onTestFinished(async () => {
+    stop = async () => {
       child.kill('SIGKILL');
       if (child.exitCode === null && child.signalCode === null) await once(child, 'exit');
-    });
+    };
+    onTestFinished(stop);
     return `127.0.0.1:${seed}`;
   };
-  return { root, nova, serve };
+  return { root, nova, serve, stop: () => stop() };
 }
 
 async function check(index: NovaIndex, large: Uint8Array) {
@@ -78,6 +82,16 @@ async function check(index: NovaIndex, large: Uint8Array) {
   expect(files.map((item) => item.path)).toEqual(['a.txt', 'sub/b.txt']);
   expect(print(await readAll(index.read(files[1]!)))).toBe('two');
 }
+
+/** Text that shrinks to so little that the pace of the line stays unknown, and every reply gets compressed. */
+const story = (length: number): Uint8Array =>
+  text('It rained in Oslo, and nobody had an umbrella. '.repeat(length / 40)).subarray(0, length);
+
+/** How much of some replies there was, and whether any of them were compressed. */
+const sum = (replies: readonly { codec: number; length: number }[]) => ({
+  bytes: replies.reduce((sum, reply) => sum + reply.length, 0),
+  packed: replies.some((reply) => reply.codec === ZSTD),
+});
 
 describe.skipIf(!cli)('with nova-cli', () => {
   for (const kind of ['v3', 'v4', 'private'] as const) {
@@ -165,4 +179,89 @@ describe.skipIf(!cli)('with nova-cli', () => {
       expect(hits).toContain('hello.txt');
     });
   }
+
+  // Without zstd in Node.js, the first of these settings is the same as the second.
+  const settings = [
+    { mine: true, theirs: true, packed: CODECS !== 0 },
+    { mine: false, theirs: true, packed: false },
+    { mine: true, theirs: false, packed: false },
+  ] as const;
+  const long = story(3_000_000);
+  const pages = Array.from({ length: 80 }, (_, i) => text(`Page ${i}. ${print(story(2000 + i))}`));
+  const total = [long, ...pages].reduce((sum, data) => sum + data.length, 0);
+
+  it('reads what it compresses, in batches', { timeout: 110_000 }, async () => {
+    const { root, nova, serve, stop } = await profile();
+    await mkdir(join(root, 'pages'));
+    await writeFile(join(root, 'long.txt'), long);
+    for (const [i, page] of pages.entries()) {
+      await writeFile(join(root, 'pages', `${i}.txt`), page);
+      await writeFile(join(root, `entry ${i}.txt`), `entry ${i}`);
+    }
+    await nova('keygen', 'owner', '--unprotected');
+    const id = (await nova('create', 'Compressed'))['id'] as string;
+    const single = pages.map((_, i) => join(root, `entry ${i}.txt`));
+    await nova('add', id, join(root, 'long.txt'), join(root, 'pages'), ...single);
+    const { index_id: reference } = (await nova('publish', id, 'owner')) as { index_id: string };
+    const { requests, replies } = watchTraffic().client;
+    for (const { mine, theirs, packed } of settings) {
+      await stop();
+      await nova('compression', theirs ? 'on' : 'off');
+      const client = newClient({ seeds: [serve()], discoveryTime: 15_000, compression: mine });
+      const index = await client.open(reference);
+      requests.length = replies.length = 0;
+      const entries = await collect(index.entries());
+      expect(entries).toHaveLength(82);
+      expect(requests.filter((request) => request.start === BATCH).length).toBeGreaterThan(0);
+      expect(requests.length).toBeLessThan(8);
+      const file = entries.find((entry) => entry.name === 'long.txt') as FileEntry;
+      expect(Buffer.compare(await readAll(index.read(file)), long)).toBe(0);
+      requests.length = 0;
+      const out = join(root, `out ${mine} ${theirs}`);
+      await index.download(entries.find((entry) => entry.name === 'pages') as FolderEntry, out);
+      for (const [i, page] of pages.entries()) {
+        expect(Buffer.compare(await readFile(join(out, `${i}.txt`)), page)).toBe(0);
+      }
+      expect(requests.at(-1)?.start).toBe(BATCH);
+      expect(requests).toHaveLength(2);
+      const sent = sum(replies);
+      expect(sent.packed).toBe(packed);
+      if (packed) expect(sent.bytes).toBeLessThan(total / 10);
+      else expect(sent.bytes).toBeGreaterThan(total);
+    }
+  });
+
+  it('is read by it with compression, in batches', { timeout: 110_000 }, async () => {
+    const owner = SigningKey.generate();
+    const store = new MemoryStore();
+    const draft = Draft.create(store, 'Compressed');
+    const file = await draft.addFile(long, { name: 'long.txt' });
+    const named = Object.fromEntries(pages.map((page, i) => [`${i}.txt`, page]));
+    const folder = await draft.addFolder(named, { name: 'pages' });
+    for (const i of pages.keys()) await draft.addFile(text(`entry ${i}`), { name: `entry ${i}` });
+    const { indexId } = await draft.publish(owner);
+    const { requests, replies } = watchTraffic().server;
+    for (const { mine, theirs, packed } of settings) {
+      const server = await startServer(store, { compression: mine });
+      const { root, nova } = await profile();
+      await nova('compression', theirs ? 'on' : 'off');
+      const at = ['--bootstrap', `127.0.0.1:${server.udpPort}`];
+      requests.length = replies.length = 0;
+      await nova(...at, 'follow', indexId, '--trust', owner.publicKey);
+      const out = join(root, 'out');
+      await nova(...at, 'download', indexId, `${file}`, '-o', out);
+      expect(Buffer.compare(await readFile(join(out, 'long.txt')), long)).toBe(0);
+      await nova(...at, 'download', indexId, `${folder}`, '-o', out);
+      for (const [i, page] of pages.entries()) {
+        expect(Buffer.compare(await readFile(join(out, 'pages', `${i}.txt`)), page)).toBe(0);
+      }
+      expect(requests.some((request) => request.start === BATCH)).toBe(true);
+      expect(requests.some((request) => request.codecs !== 0)).toBe(theirs);
+      const sent = sum(replies);
+      expect(sent.packed).toBe(packed);
+      if (packed) expect(sent.bytes).toBeLessThan(total / 10);
+      else expect(sent.bytes).toBeGreaterThan(total);
+      await server.close();
+    }
+  });
 });

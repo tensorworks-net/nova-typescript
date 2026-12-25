@@ -5,13 +5,14 @@ import type { Policy } from './authority.js';
 import { RANGE, hash, hasher, metadataKey } from './blake3.js';
 import { equal, fromHex, toHex } from './bytes.js';
 import { decode } from './cbor.js';
+import { MAX_BATCH } from './channel.js';
 import {
   InvalidArgumentError,
   NotFoundError,
   UnavailableError,
   VerificationError,
 } from './errors.js';
-import { mapAhead, type Library } from './library.js';
+import { grouped, mapAhead, type Library } from './library.js';
 import { formatInvite, indexUrl, versionUrl } from './links.js';
 import {
   decodeEntry,
@@ -27,7 +28,14 @@ import {
 import { decodeConfig, type Config, type Schema, type Semantics } from './schema.js';
 import { Cipher, checkKeys, type IndexKeys } from './secrets.js';
 import { words } from './text.js';
-import { decodeDirectory, findLeaf, walk, type Directory, type Item } from './tree.js';
+import {
+  decodeDirectory,
+  findLeaf,
+  walk,
+  type Directory,
+  type FileItem,
+  type Item,
+} from './tree.js';
 import { Version } from './version.js';
 
 /** Something whose bytes can be read: a file entry, or a file in a folder. */
@@ -50,7 +58,9 @@ export interface DownloadOptions {
 }
 
 const AHEAD = 4;
-const ENTRIES_AHEAD = 8;
+const GROUPS_AHEAD = 2;
+/** Files up to this size gain from sharing a reply. */
+const SMALL = 256 * 1024;
 
 /** One verified version of an index. Its entries and files are checked as they are read. */
 export class NovaIndex {
@@ -170,18 +180,39 @@ export class NovaIndex {
     return this.state;
   }
 
-  private async load(item: Item, signal: AbortSignal | undefined): Promise<Entry> {
-    if (item.kind !== 'file') throw new VerificationError('The metadata tree has a foreign item');
-    const record = await this.state.library.object(item.manifest, signal);
+  private decode(item: FileItem, record: Uint8Array): Entry {
     const data = this.#cipher ? this.#cipher.open(record) : record;
     return decodeEntry(data, item.id, item.addedAt, this.#rules);
+  }
+
+  /** The entries of these items, up to the first one that fails. */
+  private async load(
+    items: readonly Item[],
+    signal: AbortSignal | undefined,
+  ): Promise<{ entries: Entry[]; error?: unknown }> {
+    const files = items.filter((item) => item.kind === 'file');
+    const ids = files.map((item) => item.manifest);
+    const entries: Entry[] = [];
+    try {
+      for await (const record of this.state.library.objects(ids, signal)) {
+        entries.push(this.decode(files[entries.length]!, record));
+      }
+    } catch (error) {
+      return { entries, error };
+    }
+    return { entries };
   }
 
   /** All entries, in no meaningful order. They load as you go, so stopping early is cheap. */
   async *entries(options: { signal?: AbortSignal } = {}): AsyncGenerator<Entry, void, undefined> {
     const { library, directory } = this.state;
-    const items = walk(library, directory.metadata, false, options.signal);
-    yield* mapAhead(items, ENTRIES_AHEAD, (item) => this.load(item, options.signal));
+    const { signal } = options;
+    const groups = grouped(walk(library, directory.metadata, false, signal));
+    const loaded = mapAhead(groups, GROUPS_AHEAD, (items) => this.load(items, signal));
+    for await (const group of loaded) {
+      yield* group.entries;
+      if ('error' in group) throw group.error;
+    }
   }
 
   /** One entry by its ID. Undefined means that the signed tree proves there is none. */
@@ -192,8 +223,8 @@ export class NovaIndex {
     const { library, directory } = this.state;
     const key = toHex(metadataKey(id)).slice(0, 32);
     const items = await findLeaf(library, directory.metadata, key, false, options.signal);
-    const item = items?.find((item) => item.kind === 'file' && item.id === id);
-    return item && this.load(item, options.signal);
+    const item = items?.find((item): item is FileItem => item.kind === 'file' && item.id === id);
+    return item && this.decode(item, await library.object(item.manifest, options.signal));
   }
 
   /**
@@ -232,7 +263,12 @@ export class NovaIndex {
     return { root, size, ...(plain !== undefined && { plain }) };
   }
 
-  private ranges(file: Readable | Content, options: ReadOptions): AsyncGenerator<Uint8Array> {
+  /** `ready` has the bytes of a small file that arrived with others. */
+  private ranges(
+    file: Readable | Content,
+    options: ReadOptions,
+    ready?: Uint8Array,
+  ): AsyncGenerator<Uint8Array> {
     const { root, size, plain } = this.content(file);
     const { start = 0, end = size, signal } = options;
     if (!(Number.isSafeInteger(start) && Number.isSafeInteger(end) && start >= 0 && end >= start)) {
@@ -244,7 +280,10 @@ export class NovaIndex {
     };
     const { library } = this.state;
     return mapAhead(starts(), AHEAD, async (at) => {
-      let data = await library.range(root, size, at, Math.min(RANGE, size - at), signal);
+      let data =
+        ready?.length === size
+          ? ready
+          : await library.range(root, size, at, Math.min(RANGE, size - at), signal);
       if (plain !== undefined) data = this.#cipher!.file(fromHex(plain), at, data);
       return data.subarray(Math.max(0, start - at), last - at);
     });
@@ -257,13 +296,18 @@ export class NovaIndex {
    * Reading a whole file also checks the original file as a whole, after decryption, and throws at the end if
    * it is wrong. {@link download} does this before the file appears.
    */
-  async *read(
+  read(file: Readable, options: ReadOptions = {}): AsyncGenerator<Uint8Array, void, undefined> {
+    return this.checked(file, options);
+  }
+
+  private async *checked(
     file: Readable,
-    options: ReadOptions = {},
+    options: ReadOptions,
+    ready?: Uint8Array,
   ): AsyncGenerator<Uint8Array, void, undefined> {
     const whole = (options.start ?? 0) === 0 && (options.end ?? file.size) >= file.size;
     const digest = whole ? hasher() : undefined;
-    for await (const part of this.ranges(file, options)) {
+    for await (const part of this.ranges(file, options, ready)) {
       digest?.update(part);
       yield part;
     }
@@ -283,7 +327,7 @@ export class NovaIndex {
   ): Promise<void> {
     const { filter = () => true, onProgress, signal } = options;
     let done = 0;
-    const save = async (file: Readable, target: string): Promise<void> => {
+    const save = async (file: Readable, target: string, ready?: Uint8Array): Promise<void> => {
       // Fail before touching the disk if the file cannot be had.
       this.content(file);
       await mkdir(dirname(target), { recursive: true });
@@ -294,7 +338,7 @@ export class NovaIndex {
       const output = await open(temporary, 'wx');
       try {
         try {
-          for await (const part of this.read(file, signal ? { signal } : {})) {
+          for await (const part of this.checked(file, signal ? { signal } : {}, ready)) {
             await output.writeFile(part);
             done += part.length;
             onProgress?.(done);
@@ -314,9 +358,18 @@ export class NovaIndex {
     const files = await this.files(item, signal ? { signal } : {});
     const taken = new Set<string>();
     await mkdir(path, { recursive: true });
-    for (const file of files) {
-      const target = safePath(file.path, taken);
-      if (filter(file)) await save(file, join(path, ...target.split('/')));
+    const chosen = files
+      .map((file) => ({ file, target: join(path, ...safePath(file.path, taken).split('/')) }))
+      .filter(({ file }) => filter(file));
+    for (const group of together(chosen)) {
+      // Nobody has to send an empty file.
+      const roots = group.flatMap(({ file }) => (file.size > 0 ? [file.root!] : []));
+      const contents =
+        roots.length > 1 ? this.state.library.objects(roots, signal, false) : undefined;
+      for (const { file, target } of group) {
+        const next = file.size > 0 ? await contents?.next() : undefined;
+        await save(file, target, next?.value ?? undefined);
+      }
     }
   }
 
@@ -343,6 +396,24 @@ export class NovaIndex {
     }
     throw new NotFoundError('This is not an earlier version of the index');
   }
+}
+
+/** Small files next to each other in groups that fit into one reply, and all others alone. */
+function* together<T extends { file: FolderFile }>(files: readonly T[]): Generator<T[]> {
+  let [group, size]: [T[], number] = [[], 0];
+  for (const item of files) {
+    const small = item.file.root !== undefined && item.file.size <= SMALL;
+    if (
+      group.length > 0 &&
+      !(small && size + item.file.size <= RANGE && group.length < MAX_BATCH)
+    ) {
+      yield group;
+      [group, size] = [[], 0];
+    }
+    group.push(item);
+    size += small ? item.file.size : Infinity;
+  }
+  if (group.length > 0) yield group;
 }
 
 const RESERVED = /^(con|prn|aux|nul|com[0-9¹²³]|lpt[0-9¹²³])(\.|$)/i;

@@ -20,6 +20,20 @@ The first request for a part of a large file makes the server read all of it, at
 For files of more than about 1 GB, readers can time out and try again until that is done. The proofs stay in memory, up to
 64 MB, which covers about 16 GB of files.
 
+## Compression
+
+Peers compress what they send with zstd where that gets it to the reader sooner. The reader names the pace of its line, and the
+sender leaves data alone that does not shrink. It is on by default on both sides, and needs Node.js 22.15, 23.8 or later.
+Files and hashes stay the same, and so does what a store keeps.
+
+```ts
+const client = new Client({ peers, compression: false }); // ask for everything as it is
+const server = await serve(store, { compression: false }); // send everything as it is
+```
+
+The size of a compressed reply says a little about its contents to someone who watches the encrypted connection. Turn it off if
+that matters to you. Files of an index with an encryption key do not shrink.
+
 ## How others find it
 
 - **By address:** `peers` of the client with the TCP address.

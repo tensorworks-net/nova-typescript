@@ -3,12 +3,12 @@ import { createSocket } from 'node:dgram';
 import { once } from 'node:events';
 import { describe, expect, it, onTestFinished } from 'vitest';
 import { derive, keyed } from '../src/blake3.js';
-import { fromHex, readBe32, toHex } from '../src/bytes.js';
+import { fromHex, toHex } from '../src/bytes.js';
 import { Fields, decode, encode } from '../src/cbor.js';
-import { Channel, RPC, TICKET, request } from '../src/channel.js';
-import { Draft, Identity, MemoryStore, SigningKey, type FileEntry } from '../src/index.js';
+import { RPC, TICKET, request } from '../src/channel.js';
+import { Draft, MemoryStore, SigningKey, type FileEntry } from '../src/index.js';
 import { topicOf } from '../src/peers.js';
-import { newClient, startServer } from './helpers.js';
+import { dial, newClient, startServer } from './helpers.js';
 import { collect, largeFile, readAll } from './support.js';
 
 const owner = SigningKey.generate();
@@ -23,19 +23,6 @@ class LyingStore extends MemoryStore {
   }
 }
 
-async function raw(port: number): Promise<(data: Uint8Array) => Promise<Uint8Array>> {
-  const socket = connect(port, '127.0.0.1');
-  onTestFinished(() => {
-    socket.destroy();
-  });
-  await once(socket, 'connect');
-  const channel = await Channel.connect(socket, new Identity(), 2000);
-  return async (data) => {
-    await channel.write(data);
-    return channel.read(readBe32(await channel.read(4)));
-  };
-}
-
 describe('server', () => {
   it('answers requests and refuses the rest', async () => {
     const store = new MemoryStore();
@@ -43,7 +30,8 @@ describe('server', () => {
     await draft.addFile(largeFile(), { name: 'large.bin' });
     const version = await draft.publish(owner);
     const server = await startServer(store);
-    const ask = await raw(server.port);
+    const send = await dial(server.port);
+    const ask = async (data: Uint8Array) => (await send(data)).payload;
     const root = fromHex((draft.entries()[0] as FileEntry).root!);
     expect((await ask(request(root, 1024, 100))).length).toBeGreaterThan(1024);
     for (const [start, length] of [
@@ -77,6 +65,8 @@ describe('server', () => {
     }
     expect(held).toBe(2);
 
+    // A refusal does not affect the next request.
+    expect(await ask(request(root, 1, 100))).toHaveLength(0);
     // A ticket lets the server prove itself over UDP.
     const ticket = await ask(request(new Uint8Array(32), TICKET, 0));
     const socket = createSocket('udp4');
@@ -117,7 +107,7 @@ describe('server', () => {
     const store = new MemoryStore();
     const { indexId } = await Draft.create(store, 'Index').publish(owner);
     const server = await startServer(store, { timeout: 300 });
-    for (const data of ['GET / HTTP/1.1\r\n\r\n', `NOVAID02${'\0'.repeat(32)}`, 'x'.repeat(5000)]) {
+    for (const data of ['GET / HTTP/1.1\r\n\r\n', `NOVAID03${'\0'.repeat(32)}`, 'x'.repeat(5000)]) {
       const socket = connect(server.port, '127.0.0.1');
       socket.on('error', () => undefined);
       socket.write(data);

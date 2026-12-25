@@ -1,14 +1,14 @@
 import { RANGE } from './blake3.js';
 import { MAX_OBJECT } from './cbor.js';
-import { Identity } from './channel.js';
+import { Identity, MAX_BATCH } from './channel.js';
 import { ConflictError, VerificationError } from './errors.js';
 import { PeerPool } from './peers.js';
 import { readObject, type Store } from './store.js';
-import type { Objects } from './tree.js';
+import type { Catalog, Objects } from './tree.js';
 import { Version } from './version.js';
 
 /** Objects from a local store first, and then from peers. */
-export class Library implements Objects {
+export class Library implements Catalog {
   constructor(
     readonly store: Store | undefined,
     readonly peers: PeerPool | undefined,
@@ -20,6 +20,36 @@ export class Library implements Objects {
     const data = await (this.peers ?? emptyPool()).object(id, signal);
     if (data.length <= MAX_OBJECT) await this.store?.put(data);
     return data;
+  }
+
+  /**
+   * Objects in this order. Peers send many in one reply, which saves most of the round trips. The store keeps
+   * them unless `keep` is false.
+   */
+  async *objects(
+    ids: readonly string[],
+    signal?: AbortSignal,
+    keep = true,
+  ): AsyncGenerator<Uint8Array, void, undefined> {
+    const sizes = await Promise.all(ids.map(async (id) => this.store?.size(id)));
+    const missing = new Set(ids.filter((_, i) => sizes[i] === undefined));
+    const ready = new Map<string, Uint8Array>();
+    for (const id of ids) {
+      if (missing.has(id) && missing.size > 1 && this.peers) {
+        // The ones before this are not missing anymore, so it is the first.
+        const batch = await this.peers.batch([...missing], signal);
+        for (const [found, data] of batch) {
+          ready.set(found, data);
+          missing.delete(found);
+        }
+        // Peers that fail at this can still have one object at a time.
+        if (!batch.has(id)) missing.clear();
+      }
+      missing.delete(id);
+      const data = ready.get(id);
+      if (data && keep && data.length <= MAX_OBJECT) await this.store?.put(data);
+      yield data ?? (await this.object(id, signal));
+    }
   }
 
   async range(
@@ -36,7 +66,8 @@ export class Library implements Objects {
   }
 }
 
-const emptyPool = (): PeerPool => new PeerPool({ identity: new Identity(), timeout: 0 });
+const emptyPool = (): PeerPool =>
+  new PeerPool({ identity: new Identity(), timeout: 0, compression: false });
 
 /** Load a version and check its whole chain, or the part after `since`. */
 export async function loadChain(
@@ -102,4 +133,16 @@ export async function* mapAhead<T, R>(
   } finally {
     await Promise.allSettled(queue);
   }
+}
+
+/** Items in groups for batches. The first ones are small, so that stopping early stays cheap. */
+export async function* grouped<T>(items: AsyncIterable<T>): AsyncGenerator<T[], void, undefined> {
+  let [group, size]: [T[], number] = [[], 32];
+  for await (const item of items) {
+    group.push(item);
+    if (group.length < size) continue;
+    yield group;
+    [group, size] = [[], Math.min(size * 2, MAX_BATCH)];
+  }
+  if (group.length > 0) yield group;
 }

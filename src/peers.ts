@@ -1,8 +1,9 @@
 import { connect, isIPv6 } from 'node:net';
 import { RANGE, decodeRange, derive, keyed } from './blake3.js';
-import { fromHex, le64, parseHex, readBe32, readBe64, toHex } from './bytes.js';
+import { concat, fromHex, le64, parseHex, readBe32, readBe64, toHex } from './bytes.js';
 import { Fields, decode, encode } from './cbor.js';
-import { Channel, RPC, request, type Identity } from './channel.js';
+import { ABSENT, BATCH, Channel, MAX_BATCH, RPC, request, type Identity } from './channel.js';
+import { CODECS, Taker, ZSTD, unpack } from './compression.js';
 import {
   InvalidArgumentError,
   NetworkError,
@@ -39,11 +40,27 @@ export const formatAddress = ({ host, port }: PeerAddress): string =>
   isIPv6(host) ? `[${host}]:${port}` : `${host}:${port}`;
 
 const MAX_WHOLE = RANGE;
-const MAX_ENCODED = RANGE + 65_536;
+export const MAX_ENCODED = RANGE + 65_536;
 const PER_PEER = 4;
 const HEAD_REQUEST = encode('Head');
 
 export const topicOf = (id: Uint8Array): Uint8Array => derive('nova gossip topic v1', id);
+
+/** The objects in the reply to a batch, all of them verified. Those beyond its end did not fit. */
+function readBatch(ids: readonly string[], reply: Uint8Array): Map<string, Uint8Array> {
+  const found = new Map<string, Uint8Array>();
+  let at = 0;
+  for (const id of ids) {
+    if (at === reply.length) return found;
+    const size = reply.length < at + 4 ? Infinity : readBe32(reply, at);
+    at += 4;
+    if (size === ABSENT) continue;
+    if (size > reply.length - at) throw new ProtocolError('A peer sent an incomplete batch');
+    found.set(id, verifyObject(id, reply.subarray(at, (at += size))));
+  }
+  if (at !== reply.length) throw new ProtocolError('A peer sent more than was asked for');
+  return found;
+}
 
 /** Hide or reveal a version hash in an announcement. */
 export function sealHead(id: Uint8Array, sequence: number, version: Uint8Array): Uint8Array {
@@ -57,6 +74,9 @@ class Peer {
   readonly waiting: (() => void)[] = [];
   failures = 0;
   retryAt = 0;
+  readonly taker = new Taker();
+  /** It had nothing of the last batch. */
+  bare = false;
 
   constructor(readonly address: PeerAddress) {}
 }
@@ -72,6 +92,7 @@ export class PeerPool {
     private readonly options: {
       readonly identity: Identity;
       readonly timeout: number;
+      readonly compression: boolean;
       readonly peering?: SecretKey | undefined;
     },
   ) {}
@@ -157,6 +178,8 @@ export class PeerPool {
     signal: AbortSignal | undefined,
   ): Promise<Uint8Array> {
     signal?.throwIfAborted();
+    const { taker } = peer;
+    const codecs = this.options.compression ? CODECS : 0;
     while (peer.open >= PER_PEER) await new Promise<void>((resolve) => peer.waiting.push(resolve));
     peer.open += 1;
     try {
@@ -178,10 +201,25 @@ export class PeerPool {
           // Closing marks this while the connection was being made.
           if (this.closing || signal?.aborted) channel.close();
           signal?.addEventListener('abort', abort, { once: true });
+          data[40] = codecs;
+          data[41] = codecs && taker.pace;
           await channel.write(data);
-          const length = readBe32(await channel.read(4));
+          const prefix = readBe32(await channel.read(4));
+          const [codec, length] = [prefix >>> 24, prefix & 0xff_ffff];
           if (length > limit) throw new ProtocolError('A peer sent a reply that is too long');
-          const reply = await channel.read(length);
+          if (codec !== 0 && !(codec === ZSTD && codecs)) {
+            throw new ProtocolError('A peer used a codec that it was not offered');
+          }
+          // What came along with the prefix says nothing about the pace.
+          const early = channel.buffered;
+          let begun = performance.now();
+          let reply = await channel.read(length);
+          taker.received(length - early, performance.now() - begun);
+          if (codec === ZSTD) {
+            begun = performance.now();
+            reply = await unpack(reply, limit);
+            taker.unpacked(reply.length, performance.now() - begun);
+          }
           peer.idle.push(channel);
           peer.failures = 0;
           peer.retryAt = 0;
@@ -209,32 +247,50 @@ export class PeerPool {
     peer.retryAt = Date.now() + 1000 * 2 ** Math.min(peer.failures, 6);
   }
 
+  /**
+   * Peers in turns, so that several requests at once spread over them. Those that failed come last, and
+   * before them those of a higher `rank`.
+   */
+  private order(rank: (peer: Peer) => number = () => 0): Peer[] {
+    const now = Date.now();
+    const all = [...this.#peers.values()];
+    const turn = all.length > 0 ? this.#turn++ % all.length : 0;
+    const place = (peer: Peer): number => (peer.retryAt > now ? 2 : rank(peer));
+    return [...all.slice(turn), ...all.slice(0, turn)].sort((a, b) => place(a) - place(b));
+  }
+
+  /** Send one request and check the reply. Undefined means that the peer has no answer. */
+  private async ask<T>(
+    peer: Peer,
+    data: Uint8Array,
+    limit: number,
+    signal: AbortSignal | undefined,
+    check: (reply: Uint8Array) => T,
+  ): Promise<T | undefined> {
+    const reply = await this.exchange(peer, data, limit, signal);
+    if (reply.length === 0) return undefined;
+    try {
+      return check(reply);
+    } catch (error) {
+      this.penalize(peer);
+      throw error;
+    }
+  }
+
   /** Ask one peer after the other until an answer passes `check`. */
-  private async first<T>(
+  private async first<T extends object>(
     what: string,
     data: Uint8Array,
     limit: number,
     signal: AbortSignal | undefined,
     check: (reply: Uint8Array) => T,
   ): Promise<T> {
-    const now = Date.now();
-    const all = [...this.#peers.values()];
-    const turn = all.length > 0 ? this.#turn++ % all.length : 0;
-    // Take turns, so that several requests at once spread over the peers. Peers that failed come last.
-    const order = [...all.slice(turn), ...all.slice(0, turn)].sort(
-      (a, b) => Number(a.retryAt > now) - Number(b.retryAt > now),
-    );
+    const all = this.order();
     const errors: unknown[] = [];
-    for (const peer of order) {
+    for (const peer of all) {
       try {
-        const reply = await this.exchange(peer, data, limit, signal);
-        if (reply.length === 0) continue;
-        try {
-          return check(reply);
-        } catch (error) {
-          this.penalize(peer);
-          throw error;
-        }
+        const answer = await this.ask(peer, data, limit, signal, check);
+        if (answer) return answer;
       } catch (error) {
         signal?.throwIfAborted();
         if (!(error instanceof NovaError)) throw error;
@@ -258,6 +314,31 @@ export class PeerPool {
       if (reply.length < 8 || size > MAX_WHOLE) throw new ProtocolError('A peer sent a bad object');
       return verifyObject(id, decodeRange(root, size, 0, size, reply.subarray(8)));
     });
+  }
+
+  /**
+   * As many of these small objects as one peer has and one reply holds. It goes on to other peers until one has
+   * the first object, so without that nobody seems to have it.
+   */
+  async batch(ids: readonly string[], signal?: AbortSignal): Promise<Map<string, Uint8Array>> {
+    const found = new Map<string, Uint8Array>();
+    for (const peer of this.order((peer) => Number(peer.bare))) {
+      const wanted = ids.filter((id) => !found.has(id)).slice(0, MAX_BATCH);
+      const body = concat(...wanted.map((id) => fromHex(id)));
+      const data = request(new Uint8Array(32), BATCH, body.length, body);
+      try {
+        const objects = await this.ask(peer, data, MAX_ENCODED, signal, (reply) =>
+          readBatch(wanted, reply),
+        );
+        for (const [id, object] of objects ?? []) found.set(id, object);
+        peer.bare = !objects?.size;
+      } catch (error) {
+        signal?.throwIfAborted();
+        if (!(error instanceof NovaError)) throw error;
+      }
+      if (found.has(ids[0]!)) break;
+    }
+    return found;
   }
 
   range(

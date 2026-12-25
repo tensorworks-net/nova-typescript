@@ -61,6 +61,7 @@ node examples/read.ts INDEX_ID 127.0.0.1:47480
 | Publish         | Files, folders, metadata with a schema, and edits of an existing index     |
 | Keys            | One key, or [several with separate roles](docs/publishing-keys.md)         |
 | Private indexes | Peering keys, encryption and invites                                       |
+| Transfer        | Compressed with zstd where that is faster, and small objects in batches    |
 | Find peers      | By address, through a seed, or on the local network                        |
 
 These parts of Nova are **not** included: finding peers through the public libp2p network, NAT traversal, bridges to

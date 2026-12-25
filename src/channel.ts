@@ -17,7 +17,7 @@ import { SigningKey, verifySignature } from './keys.js';
 import { Handshake, type Session } from './noise.js';
 import type { SecretKey } from './secrets.js';
 
-const HELLO = utf8('NOVAID02');
+const HELLO = utf8('NOVAID03');
 const TAG = 16;
 const MAX_FRAME = 65_535;
 const PROOF = 104;
@@ -29,6 +29,11 @@ export const RPC = MAX;
 export const BLOCK = MAX - 1n;
 export const PRIVATE = MAX - 2n;
 export const TICKET = MAX - 3n;
+export const BATCH = MAX - 4n;
+/** Objects in one batch, at most. */
+export const MAX_BATCH = 512;
+/** In place of the size of an object that a peer does not have. */
+export const ABSENT = 0xffff_ffff;
 
 /** Bytes that arrived in pieces and are taken out in others. */
 class ByteQueue {
@@ -96,6 +101,10 @@ class Wire {
 
   get closed(): boolean {
     return this.#error !== undefined || this.socket.destroyed;
+  }
+
+  get buffered(): number {
+    return this.#inbox.size;
   }
 
   async read(length: number): Promise<Uint8Array> {
@@ -214,6 +223,11 @@ export class Channel {
     return this.wire.closed;
   }
 
+  /** About how many bytes have arrived that nobody has read. */
+  get buffered(): number {
+    return this.#inbox.size + this.wire.buffered;
+  }
+
   close(): void {
     this.wire.socket.destroy();
   }
@@ -252,11 +266,14 @@ export class Channel {
     return this.#inbox.take(length);
   }
 
-  async write(data: Uint8Array): Promise<void> {
+  /** Send bytes, with a new frame for each argument. */
+  async write(...parts: readonly Uint8Array[]): Promise<void> {
     const out: Uint8Array[] = [];
-    for (let at = 0; at < data.length; at += MAX_FRAME - TAG) {
-      const part = data.subarray(at, at + MAX_FRAME - TAG);
-      out.push(be16(part.length + TAG), this.session.send.encrypt(part));
+    for (const data of parts) {
+      for (let at = 0; at < data.length; at += MAX_FRAME - TAG) {
+        const part = data.subarray(at, at + MAX_FRAME - TAG);
+        out.push(be16(part.length + TAG), this.session.send.encrypt(part));
+      }
     }
     await this.wire.write(concat(...out));
   }
@@ -307,7 +324,7 @@ const privatePrologue = (session: Uint8Array, client: Uint8Array, server: Uint8A
 const hint = (key: SecretKey, prologue: Uint8Array): Uint8Array =>
   keyed(key.derive('nova private session hint v2'), prologue);
 
-/** A request header, with the bytes of a procedure call after it. */
+/** A request header that accepts no codec, with the bytes of a procedure call or a batch after it. */
 export const request = (
   key: Uint8Array,
   start: number | bigint,

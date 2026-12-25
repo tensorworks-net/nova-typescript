@@ -28,6 +28,8 @@ export interface ClientOptions {
   readonly timeout?: number;
   /** Milliseconds to wait for the first peers from seeds and the local network. The default is 4,000. */
   readonly discoveryTime?: number;
+  /** Let peers compress what they send, where Node.js has zstd (22.15 and later). On by default. */
+  readonly compression?: boolean;
   /** Who this client is to its peers. A new identity by default. */
   readonly identity?: Identity;
 }
@@ -64,7 +66,11 @@ export class Client implements AsyncDisposable {
   constructor(options: ClientOptions = {}) {
     this.#options = options;
     this.#identity = options.identity ?? new Identity();
-    this.#pool = new PeerPool({ identity: this.#identity, timeout: options.timeout ?? 10_000 });
+    this.#pool = new PeerPool({
+      identity: this.#identity,
+      timeout: options.timeout ?? 10_000,
+      compression: options.compression ?? true,
+    });
     for (const peer of options.peers ?? []) this.addPeer(peer);
   }
 

@@ -6,7 +6,7 @@ import { toHex } from './bytes.js';
 import { decode, encode } from './cbor.js';
 import { ConflictError, InvalidArgumentError, NotFoundError, PermissionError } from './errors.js';
 import type { Signer } from './keys.js';
-import { Library, loadChain } from './library.js';
+import { Library, grouped, loadChain } from './library.js';
 import { formatInvite } from './links.js';
 import { NovaIndex } from './nova-index.js';
 import {
@@ -44,6 +44,7 @@ import {
   walk,
   type Link,
   type Placed,
+  type Catalog,
 } from './tree.js';
 import { Version, nameProblem } from './version.js';
 
@@ -176,15 +177,22 @@ export class Draft {
       for (const id of [version.directory, directory.schema]) {
         await draft.#store.put(await library.object(id));
       }
-      const copy = {
-        object: async (id: string): Promise<Uint8Array> => {
+      const copy: Catalog = {
+        async object(id) {
           const data = await library.object(id);
           await draft.#store.put(data);
           return data;
         },
+        async *objects(ids) {
+          for await (const data of library.objects(ids)) {
+            await draft.#store.put(data);
+            yield data;
+          }
+        },
       };
-      for await (const item of walk(copy, directory.metadata, false)) {
-        if (item.kind === 'file') await copy.object(item.manifest);
+      for await (const items of grouped(walk(copy, directory.metadata, false))) {
+        const records = items.flatMap((item) => (item.kind === 'file' ? [item.manifest] : []));
+        for await (const _ of copy.objects(records));
       }
       for await (const _ of walk(copy, directory.content, true));
       await draft.#store.advance(draft.head(version));

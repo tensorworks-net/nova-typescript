@@ -8,6 +8,11 @@ export interface Objects {
   object(hash: string, signal?: AbortSignal): Promise<Uint8Array>;
 }
 
+/** Also finds several small objects together, in the order of their hashes. */
+export interface Catalog extends Objects {
+  objects(hashes: readonly string[], signal?: AbortSignal): AsyncIterable<Uint8Array>;
+}
+
 export interface Link {
   readonly root: string;
   readonly count: number;
@@ -21,13 +26,15 @@ export interface Directory {
   readonly externalOnly: number;
 }
 
+export interface FileItem {
+  readonly kind: 'file';
+  readonly id: number;
+  readonly addedAt: number;
+  readonly manifest: string;
+}
+
 export type Item =
-  | {
-      readonly kind: 'file';
-      readonly id: number;
-      readonly addedAt: number;
-      readonly manifest: string;
-    }
+  | FileItem
   | { readonly kind: 'range'; readonly root: string; readonly size: number; readonly start: number }
   | { readonly kind: 'block' };
 
@@ -181,21 +188,28 @@ export function decodeNode(bytes: Uint8Array, link: Link, prefix: string, conten
   return { leaf };
 }
 
-/** Visit all items below a link in key order. Nothing is loaded before it is needed. */
+/** Visit all items below a link in key order. Nodes next to each other are loaded together. */
 export async function* walk(
-  objects: Objects,
+  catalog: Catalog,
   link: Link,
   content: boolean,
   signal?: AbortSignal,
-  prefix = '',
 ): AsyncGenerator<Item, void, undefined> {
-  const node = decodeNode(await objects.object(link.root, signal), link, prefix, content);
-  if ('leaf' in node) yield* node.leaf;
-  else {
-    for (const child of node.branch) {
-      yield* walk(objects, child.link, content, signal, prefix + child.digit.toString(16));
+  const visit = async function* (node: Node, prefix: string): AsyncGenerator<Item, void> {
+    if ('leaf' in node) {
+      yield* node.leaf;
+      return;
     }
-  }
+    const roots = node.branch.map((child) => child.link.root);
+    let next = 0;
+    for await (const bytes of catalog.objects(roots, signal)) {
+      const { digit, link } = node.branch[next++]!;
+      const path = prefix + digit.toString(16);
+      yield* visit(decodeNode(bytes, link, path, content), path);
+    }
+  };
+  const root = await catalog.object(link.root, signal);
+  yield* visit(decodeNode(root, link, '', content), '');
 }
 
 /** The leaf reached along a prefix. Undefined proves that no key has it; a branch at its end is no leaf. */
